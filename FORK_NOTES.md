@@ -25,3 +25,6 @@ Since ~1.2x the server and the CEP panel refuse a bridge folder that untrusted a
 - `linkSelection()` silently does nothing when a selected clip already belongs to another link group (a video clip with its own linked audio). `link_clips_by_start` now pulls existing partners into the group, unlinks the union (needs every member selected), then links the union, and restores the original groups if the relink fails. Verified live: video + its audio + a separate WAV -> one read-back-verified group.
 - After any failed mutation the CEP bridge sets HOST_RECOVERY_REQUIRED: `inspect_operation_recovery` then `acknowledge_operation_recovery` with the returned revisions.
 - Live passes: ping, create_project, import_media, create_sequence_from_clips, add_tracks (stereo/mono mapping not yet checked), overwrite_clip on an audio track (no ripple), rename_track, unlink_selection, link_selection, link_clips_by_start, get_clip_links.
+
+## 2026-11-25 sync
+Merged upstream/main (14 commits past v1.31.0: KAV-441 CEP preflight refusals preserved as not_applied, closed-project-shell refusals, dependency bumps). No CEP panel change, no redeploy needed. `tests/bridge/refusal-preservation.test.ts` fails on this PC only because its temp bridge dir sits under %TEMP% (Everyone: Full control), the same ACL refusal as above; not a code regression.
