@@ -67,6 +67,9 @@ export async function prepareAdjacentMediaBounds(options: BridgeOptions, nodeId:
         seen[id] = true;
         var path = "";
         try { path = String(clip.projectItem.getMediaPath() || ""); } catch (pathError) {}
+        // CLAUDE-NOTE 2026-12-05: adjustment layers (and other synthetic generator items) have no media path and no
+        // physical length, so the still-image rule applies: any duration is valid. Single-clip duration edits only.
+        if (!path && ${single ? "true" : "false"}) { var isAdj = false; try { isAdj = !!clip.isAdjustmentLayer(); } catch (adjError) {} if (isAdj) path = "synthetic:adjustment-layer"; }
         if (!path) return __refuse("Physical media duration cannot be verified for an edited clip; nothing was changed.");
         if (entries.length >= 256) return __refuse("Too many linked edit sources to inspect safely; nothing was changed.");
         var placement = __findClip(id);
@@ -91,7 +94,7 @@ export async function prepareAdjacentMediaBounds(options: BridgeOptions, nodeId:
   const durationTicks = new Map<string, number>();
   for (const entry of data.entries) {
     if (!durationTicks.has(entry.mediaPath)) {
-      const still = single && /\.(png|jpe?g|tiff?|psd|gif|bmp|tga|webp|heic|heif|exr|dpx|ai|eps)$/i.test(entry.mediaPath);
+      const still = single && (entry.mediaPath === "synthetic:adjustment-layer" || /\.(png|jpe?g|tiff?|psd|gif|bmp|tga|webp|heic|heif|exr|dpx|ai|eps)$/i.test(entry.mediaPath));
       if (still) { durationTicks.set(entry.mediaPath, 0); continue; }
       const endTicks = await probeMediaDurationTicks(entry.mediaPath);
       if (endTicks === null || !Number.isSafeInteger(endTicks) || endTicks <= 0) return notApplied("Physical media duration could not be verified. Install ffprobe and use readable finite media; nothing was changed.");
@@ -120,6 +123,7 @@ export async function prepareAdjacentMediaBounds(options: BridgeOptions, nodeId:
       if (inspected.trackType !== evidence.trackType || inspected.trackIndex !== evidence.trackIndex || inspected.clipIndex !== evidence.clipIndex) return __refuse("Clip track or collection position changed during media inspection; nothing was changed.");
       var currentPath = "";
       try { currentPath = String(inspected.clip.projectItem.getMediaPath() || ""); } catch (pathError) {}
+      if (!currentPath && evidence.mediaPath === "synthetic:adjustment-layer") { var stillAdj = false; try { stillAdj = !!inspected.clip.isAdjustmentLayer(); } catch (adjError2) {} if (stillAdj) currentPath = evidence.mediaPath; }
       if (currentPath !== evidence.mediaPath) return __refuse("Media source changed during duration inspection; nothing was changed.");
       var speed = null, reversed = null;
       try { speed = Number(inspected.clip.getSpeed()); reversed = inspected.clip.isSpeedReversed(); } catch (speedError) {}

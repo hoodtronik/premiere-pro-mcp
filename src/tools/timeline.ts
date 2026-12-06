@@ -1184,6 +1184,8 @@ export function getTimelineTools(
             var mediaPath = "";
             try { if (clip.projectItem) mediaPath = String(clip.projectItem.getMediaPath()); } catch (mediaPathError) {}
             var isStillImage = /\\.(png|jpe?g|tiff?|psd|gif|bmp|tga|webp|heic|heif|exr|dpx|ai|eps)$/i.test(mediaPath);
+            // CLAUDE-NOTE 2026-12-05: an adjustment layer has no media and no length limit; treat it like a still.
+            if (!isStillImage && !mediaPath) { try { isStillImage = !!clip.isAdjustmentLayer(); } catch (adjDurError) {} }
             var speed = null;
             var reversed = null;
             try { speed = clip.getSpeed(); } catch (speedError) {}
