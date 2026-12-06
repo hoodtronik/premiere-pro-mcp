@@ -72,6 +72,13 @@ export function getProjectManagerTools(bridgeOptions: BridgeOptions) {
           return { success: false, error: "copy_to_new_location false is not supported: Premiere's scripted Project Manager always collects media into destination_path." };
         }
         const destination = escapeForExtendScript(destinationPath.replace(/\/+$/, ""));
+        const isWin = process.platform === "win32";
+        const trimmed = (isWin ? destinationPath.split("/").join("\\") : destinationPath).replace(/[\\/]+$/, "");
+        const nativeDestination = escapeForExtendScript(trimmed + (isWin ? "\\" : "/"));
+        // CLAUDE-NOTE 2026-12-05 (live, Premiere 25.2 on Windows): a destinationPath ending in a forward slash was
+        // silently ignored and Premiere wrote Copied_<project> next to the open .prproj; the script now passes the
+        // native path with a native separator (built in TS; double backslashes inside the generated script break EvalScript), and a miss names the stray folder. No // comments inside the generated
+        // script: it is evaluated as one string and a line comment there broke EvalScript.
         // Live 25.2: the settings live on projectManager.options (setting them on
         // projectManager itself is ignored), the destination must already exist,
         // process() returns 0 on success, and the copy lands in Copied_<project>.
@@ -102,13 +109,17 @@ export function getProjectManagerTools(bridgeOptions: BridgeOptions) {
           o.convertImageSequencesToClips = ${args.convert_image_sequences === true};
           o.convertAECompsToClips = ${args.convert_ae_comps === true};
           o.convertSyntheticsToClips = ${args.convert_synthetic === true};
-          o.destinationPath = "${destination}/";
+          o.destinationPath = "${nativeDestination}";
 
           var status = pm.process(project);
           var errors = [];
           try { for (var e = 0; e < pm.errors.length; e++) errors.push(String(pm.errors[e])); } catch (eErrors) {}
           if (!output.exists) {
-            return __jsonStringify({ success: false, error: "Project Manager did not create " + outputName + " in the destination (process returned " + status + ").", data: { errors: errors } });
+            var pp = String(project.path);
+            var cut = Math.max(pp.lastIndexOf(String.fromCharCode(92)), pp.lastIndexOf("/"));
+            var stray = new Folder(pp.substring(0, cut) + "/" + outputName);
+            var strayNote = stray.exists ? (" It was written next to the open project instead: " + stray.fsName) : "";
+            return __jsonStringify({ success: false, error: "Project Manager did not create " + outputName + " in the destination (process returned " + status + ")." + strayNote, data: { errors: errors, stray: stray.exists ? stray.fsName : null } });
           }
           var projects = output.getFiles("*.prproj");
           if (!projects || projects.length < 1) {
