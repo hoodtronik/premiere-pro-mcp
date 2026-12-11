@@ -28,3 +28,7 @@ Since ~1.2x the server and the CEP panel refuse a bridge folder that untrusted a
 
 ## 2026-11-25 sync
 Merged upstream/main (14 commits past v1.31.0: KAV-441 CEP preflight refusals preserved as not_applied, closed-project-shell refusals, dependency bumps). No CEP panel change, no redeploy needed. `tests/bridge/refusal-preservation.test.ts` fails on this PC only because its temp bridge dir sits under %TEMP% (Everyone: Full control), the same ACL refusal as above; not a code regression.
+
+## 2026-12-11 sync (branch hoodtronik/sync-1.33)
+Merged upstream/main (89 commits, v1.31.0 -> v1.33.0). One conflict in `src/tools/effects.ts` (apply_effect catalog scan): kept the fork's loose-name `qeVideoCatalogMatch()` with upstream's `__refuse`. Fork test fixes: `tests/tools/project-manager.test.ts` (native Windows destination path from our consolidate patch), `tests/tools/extension-actions-gate.test.ts` (+2 fork tools). Full suite on this PC: all failures left (87) are the %TEMP% ACL refusal described under "Bridge directory on this PC"; none from the merge. The CEP panel changed upstream (12 files): redeploy the panel before the next Premiere session.
+

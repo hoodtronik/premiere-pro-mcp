@@ -51,7 +51,8 @@ function host(options: { existing?: string[] } = {}) {
     errors: [],
     process: () => {
       seen.push({ ...opts });
-      const dest = String(opts.destinationPath).replace(/\/$/, "");
+      // hoodtronik fork: the tool passes a NATIVE destination path on Windows (Premiere ignored forward slashes); this mock file system is POSIX-keyed.
+      const dest = String(opts.destinationPath).replace(/\\/g, "/").replace(/\/$/, "");
       if (!fs.has(dest)) return 1;
       const out = `${dest}/Copied_MCP Test`;
       fs.set(out, { dir: true, size: 0 });
@@ -74,7 +75,7 @@ describe("consolidate_and_transfer", () => {
       success: true,
       data: { verified: true, copiedProject: "/out/transfer/Copied_MCP Test/MCP Test.prproj", scope: "active sequence: Product Spot", transferMode: "copy", fileCount: 2, files: ["MCP Test.prproj", "clip-a.mp4"] },
     });
-    expect(seen[0]).toMatchObject({ clipTransferOption: 0, includeAllSequences: false, destinationPath: "/out/transfer/" });
+    expect(seen[0]).toMatchObject({ clipTransferOption: 0, includeAllSequences: false, destinationPath: process.platform === "win32" ? "\\out\\transfer\\" : "/out/transfer/" });
   });
 
   it("refuses to reuse a destination that already has this project's copy", async () => {

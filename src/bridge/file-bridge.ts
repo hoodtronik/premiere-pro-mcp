@@ -1,6 +1,6 @@
-import { mkdirSync, openSync, closeSync, writeFileSync, readFileSync, unlinkSync, existsSync, readdirSync, renameSync, statSync, lstatSync, realpathSync, chmodSync, watch, FSWatcher, type Stats } from "node:fs";
+import { mkdirSync, openSync, closeSync, writeFileSync, readFileSync, unlinkSync, existsSync, readdirSync, renameSync, rmdirSync, statSync, lstatSync, realpathSync, chmodSync, watch, FSWatcher, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { getHelpersSource, helpersFileName, buildBootstrap } from "./script-builder.js";
@@ -262,7 +262,13 @@ export const WINDOWS_BRIDGE_ACL_SCRIPT = [
   '$current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
   '$initialize = [Environment]::GetEnvironmentVariable("PREMIERE_MCP_ACL_INITIALIZE", "Process") -eq "1"',
   '$trustedAncestors = @($current, "S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")',
-  '$replacement = [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [System.Security.AccessControl.FileSystemRights]::Delete -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor [System.Security.AccessControl.FileSystemRights]::TakeOwnership',
+  // Volume roots cannot be renamed or deleted, so Delete on C:\ is not a
+  // replaceable-ancestor right. Stock Windows 11 can grant Authenticated Users
+  // Modify (which includes Delete) on the drive root; treating that as unsafe
+  // rejects every path on C: (issue #1010). DeleteSubdirectoriesAndFiles,
+  // ChangePermissions, and TakeOwnership on the root still are.
+  '$volumeRootReplacement = [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor [System.Security.AccessControl.FileSystemRights]::TakeOwnership',
+  '$replacement = $volumeRootReplacement -bor [System.Security.AccessControl.FileSystemRights]::Delete',
   '$unsafeAncestors = @()',
   '$ancestor = (New-Object System.IO.DirectoryInfo($path)).Parent',
   'while ($null -ne $ancestor) {',
@@ -271,8 +277,9 @@ export const WINDOWS_BRIDGE_ACL_SCRIPT = [
   '  $ancestorAcl = [System.IO.Directory]::GetAccessControl($ancestor.FullName)',
   '  $ancestorOwner = $ancestorAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
   '  if ($ancestorOwner -notin $trustedAncestors) { $unsafeAncestors += [pscustomobject]@{ sid = $ancestorOwner; path = $ancestor.FullName; reason = "owner" } }',
+  '  $rightsMask = if ($null -eq $ancestor.Parent) { $volumeRootReplacement } else { $replacement }',
   '  $unsafeAncestors += @($ancestorAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {',
-  '    $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and (($_.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0) -and (($_.FileSystemRights -band $replacement) -ne 0) -and $_.IdentityReference.Value -notin $trustedAncestors -and $_.IdentityReference.Value -notlike "S-1-15-*"',
+  '    $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and (($_.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0) -and (($_.FileSystemRights -band $rightsMask) -ne 0) -and $_.IdentityReference.Value -notin $trustedAncestors -and $_.IdentityReference.Value -notlike "S-1-15-*"',
   '  } | ForEach-Object { [pscustomobject]@{ sid = $_.IdentityReference.Value; path = $ancestor.FullName; reason = "replacement_rights" } })',
   '  $ancestor = $ancestor.Parent',
   '}',
@@ -407,7 +414,53 @@ export function ensurePrivateBridgeDirectory(
 ): void {
   const createdPath = mkdirSync(dir, { recursive: true, mode: 0o700 });
   const newlyCreated = createdPath !== undefined;
+  try {
+    validatePrivateBridgeDirectory(dir, newlyCreated, platform, myUid, inspectWindowsAcl);
+  } catch (error) {
+    // A directory this call created but could not harden must not survive: a
+    // later run would treat it as pre-existing and refuse it forever (#1034).
+    if (newlyCreated) removeEmptyBridgeDirectory(dir);
+    throw error;
+  }
+}
 
+/**
+ * execFileSync's message repeats the whole -EncodedCommand payload; the useful
+ * part is PowerShell's own error line on stderr (for example the unsafe ancestry).
+ */
+function describeWindowsAclInspectionError(error: unknown): string {
+  const stderr = error && typeof error === "object" ? (error as { stderr?: unknown }).stderr : undefined;
+  let text = typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString("utf8") : "";
+  // Non-interactive powershell.exe serializes errors as CLIXML: keep the Error stream text.
+  if (text.trimStart().startsWith("#< CLIXML")) {
+    text = Array.from(text.matchAll(/<S S="Error">([\s\S]*?)<\/S>/g), (match) => match[1])
+      .join("")
+      .replace(/_x([0-9A-Fa-f]{4})_/g, (_, code: string) => String.fromCharCode(parseInt(code, 16)))
+      .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+  }
+  const line = text.split(/\r?\n/).map((entry) => entry.trim())
+    .find((entry) => entry && !/^(At line:|At char:|\+|CategoryInfo|FullyQualifiedErrorId)/.test(entry));
+  if (line) return `PowerShell ACL check failed: ${line}`;
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Remove a directory only if it is still a real, empty directory. rmdir refuses non-empty ones. */
+function removeEmptyBridgeDirectory(dir: string): void {
+  try {
+    const entry = lstatSync(dir);
+    if (entry.isDirectory() && !entry.isSymbolicLink()) rmdirSync(dir);
+  } catch {
+    // Contents appeared or the path changed: leave it for the next check to refuse.
+  }
+}
+
+function validatePrivateBridgeDirectory(
+  dir: string,
+  newlyCreated: boolean,
+  platform: NodeJS.Platform,
+  myUid: number | undefined,
+  inspectWindowsAcl: WindowsBridgeDirectoryAclInspector,
+): void {
   let st = lstatSync(dir);
   if (st.isSymbolicLink()) {
     throw new Error(`Bridge temp dir ${dir} is a symbolic link or junction; refusing to use it.`);
@@ -421,9 +474,11 @@ export function ensurePrivateBridgeDirectory(
     try {
       acl = inspectWindowsAcl(dir, newlyCreated);
     } catch (error) {
+      const reason = error instanceof Error && "code" in error && error.code === "ETIMEDOUT"
+        ? "Windows ACL check timed out. Check whether security software is delaying PowerShell (ETIMEDOUT)."
+        : describeWindowsAclInspectionError(error);
       throw new Error(
-        `Could not verify the Windows ACL for bridge temp dir ${dir}: ` +
-          `${error instanceof Error ? error.message : String(error)}`,
+        `Could not verify the Windows ACL for bridge temp dir ${dir}: ${reason}`,
       );
     }
     if (!acl.ownerSid || !acl.currentUserSid || acl.ownerSid !== acl.currentUserSid) {
@@ -481,6 +536,75 @@ export function ensurePrivateBridgeDirectory(
       throw new Error(`Bridge temp dir ${dir} could not be verified as private after chmod.`);
     }
   }
+}
+
+export const BRIDGE_DIRECTORY_REFUSED_CODE = "BRIDGE_DIRECTORY_UNSAFE";
+
+/**
+ * Shorten a bridge-directory refusal for logs and tool results: the user's home
+ * folder becomes "~" and account SIDs keep only their relative ID. The reason
+ * still names the failing check, the folder relative to home, and well-known SIDs.
+ */
+export function redactBridgeDirectoryReason(reason: string, home: string = homedir()): string {
+  let text = reason.replace(/[\r\n]+/g, " ").replace(/-EncodedCommand\s+\S+/g, "-EncodedCommand <script>").trim();
+  const trimmedHome = home.replace(/[\\/]+$/, "");
+  if (trimmedHome.length > 3) {
+    // PREMIERE_TEMP_DIR may spell the home folder with either separator.
+    const escaped = trimmedHome
+      .split(/[\\/]+/)
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("[\\\\/]+");
+    text = text.replace(new RegExp(escaped, "gi"), "~");
+  }
+  text = text.replace(/S-1-5-21-\d+-\d+-\d+-(\d+)/gi, "S-1-5-21-*-$1");
+  return text.length > 1000 ? `${text.slice(0, 997)}...` : text;
+}
+
+export const BRIDGE_DIRECTORY_REPAIR =
+  "Quit Premiere Pro, delete the premiere-mcp-bridge folder so the connector can recreate it privately, then restart the connector and your AI client. " +
+  "If the reason names an ancestor folder, its permissions let other accounts replace it: set PREMIERE_TEMP_DIR to a folder that only your account controls, " +
+  "and save the same folder in the Premiere connector panel. Run verify_premiere_connection to check again.";
+
+/** A command was refused before dispatch because the bridge directory failed its private-directory check. */
+export class BridgeDirectoryRefusedError extends Error {
+  readonly code = BRIDGE_DIRECTORY_REFUSED_CODE;
+  constructor(readonly reason: string) {
+    super(`${BRIDGE_DIRECTORY_REFUSED_CODE}: The local bridge directory was refused, so no command was sent. Reason: ${reason} Fix: ${BRIDGE_DIRECTORY_REPAIR}`);
+    this.name = "BridgeDirectoryRefusedError";
+  }
+}
+
+/** Validate the bridge directory for a command; never relaxes the check, only explains a refusal. */
+function assertBridgeDirectoryUsable(tempDir: string): void {
+  try {
+    ensurePrivateBridgeDirectory(tempDir);
+  } catch (error) {
+    if (error instanceof BridgeDirectoryRefusedError) throw error;
+    throw new BridgeDirectoryRefusedError(redactBridgeDirectoryReason(error instanceof Error ? error.message : String(error)));
+  }
+}
+
+let startupBridgeDirectoryRefusal: string | null = null;
+
+/**
+ * Startup cleanup that cannot stop the server. A refused bridge directory is a
+ * local configuration problem: keep serving so the client can show the reason
+ * (verify_premiere_connection), while every command keeps refusing the directory.
+ * Returns the redacted refusal reason, or null when cleanup ran.
+ */
+export function cleanupTempDirAtStartup(options?: BridgeOptions): string | null {
+  try {
+    cleanupTempDir(options);
+    startupBridgeDirectoryRefusal = null;
+  } catch (error) {
+    startupBridgeDirectoryRefusal = redactBridgeDirectoryReason(error instanceof Error ? error.message : String(error));
+  }
+  return startupBridgeDirectoryRefusal;
+}
+
+/** The redacted reason the startup bridge-directory check refused, if it did. */
+export function getStartupBridgeDirectoryRefusal(): string | null {
+  return startupBridgeDirectoryRefusal;
 }
 
 export function getTempDir(options?: BridgeOptions): string {
@@ -613,7 +737,7 @@ export async function sendCommand(
 /** Hold one cooperating-process lease across a tool's inspect/apply/readback calls. */
 export async function withBridgeWorkflow<T>(options: BridgeOptions | undefined, work: () => Promise<T>): Promise<T> {
   const tempDir = getTempDir(options);
-  ensurePrivateBridgeDirectory(tempDir);
+  assertBridgeDirectoryUsable(tempDir);
   if (ownsHostLease(tempDir)) return work();
   // Reuse the bounded scheduler for the entire workflow. Nested commands bypass
   // it under the inherited lease, avoiding a queue/lease inversion deadlock.
@@ -627,7 +751,7 @@ export async function withBridgeWorkflow<T>(options: BridgeOptions | undefined, 
   }).finally(finishQueue);
 }
 async function executeOwnedCommand(tempDir: string, options: BridgeOptions | undefined, work: () => Promise<CommandResult>): Promise<CommandResult> {
-  ensurePrivateBridgeDirectory(tempDir);
+  assertBridgeDirectoryUsable(tempDir);
   const nested = ownsHostLease(tempDir);
   const finishQueue = nested ? () => {} : startStage("queue_wait");
   const run = async () => {
@@ -681,7 +805,7 @@ async function sendCommandUnchecked(
 ): Promise<CommandResult> {
   const tempDir = getTempDir(options);
   const timeoutMs = options?.timeoutMs || DEFAULT_TIMEOUT_MS;
-  ensurePrivateBridgeDirectory(tempDir);
+  assertBridgeDirectoryUsable(tempDir);
 
   if (options?.failFastOnUnreadyHeartbeat || options?.requireHeartbeat) {
     const failure = heartbeatFailure(getBridgeLiveness(options), options.hostLabel, options.requireHeartbeat === true);
@@ -761,7 +885,7 @@ async function sendRawCommandUnchecked(
 ): Promise<CommandResult> {
   const tempDir = getTempDir(options);
   const timeoutMs = options?.timeoutMs || DEFAULT_TIMEOUT_MS;
-  ensurePrivateBridgeDirectory(tempDir);
+  assertBridgeDirectoryUsable(tempDir);
 
   if (options?.failFastOnUnreadyHeartbeat || options?.requireHeartbeat) {
     const failure = heartbeatFailure(getBridgeLiveness(options), options.hostLabel, options.requireHeartbeat === true);

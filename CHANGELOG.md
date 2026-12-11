@@ -4,7 +4,56 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.33.0] - 2026-12-06
+
+### Added
+
+- Experimental, off by default: `list_extension_actions` and `call_extension_action` run actions that other installed CEP extensions declare for agents (an `mcp/actions.ppro.json` file in their bundle, the Chroma product-automation contract v1), through those extensions' own panels over APPLICATION-scope CEP events. They are registered only when the operator of a local stdio server sets `PREMIERE_MCP_EXTENSION_ACTIONS=1`, never on the HTTP transport, and their handlers refuse while the gate is off; default tool counts are unchanged. They run third-party extension code, which may change the project, read or write files, or send media to a service the extension uses. A writing action is sent once and never resent; no acknowledgement, a timeout or a lost reply reports `unknown` with recovery required, and a product-reported change is `committed_unverified`. Action timeouts are capped at 5 minutes, other Premiere tools wait while an action runs, extension-supplied text is returned under `untrusted`, results over 256 KB are dropped with a note, manifests are capped at 256 KiB and 32 levels of JSON nesting, and install paths are redacted. Covered by unit tests with a simulated CEP runtime; not verified against a live Premiere host.
+
+### Fixed
+
+- Clip placement, overwrite, insert, trim, razor, ripple, playhead, keyframe and still-export writes past about 1:05:37 (1e15 ticks) pass decimal tick digits instead of ExtendScript's scientific notation. Absolute tick writes still refuse negative or invalid values before the first host edit; only ripple move deltas accept a signed value (#1032).
+- `npm audit` no longer reports minimatch: the lockfile moves to minimatch 11.0.10. Runtime dependencies get minor and patch updates, including `posthog-node` 6.2.1 and `ws` 8.23.1 (#1035).
+- A stdio server whose bridge directory fails the private-directory check no longer exits before answering `initialize`. It skips the startup cleanup, prints the reason once on stderr, and keeps serving; `verify_premiere_connection` reports `BRIDGE_DIRECTORY_UNSAFE` with the reason and the fix. The check itself is unchanged: every CEP command still refuses the directory, and its error (`BRIDGE_DIRECTORY_UNSAFE: ...`) names the reason and the fix. Reasons show the home folder as `~` and shorten account SIDs, and a failed PowerShell ACL check reports PowerShell's own error line instead of the encoded script (#1034).
+- The server and the Premiere and After Effects CEP panels remove a bridge directory they just created when hardening it fails, provided it is still empty, so a later run does not refuse it as pre-existing (#1034).
+- Fatal stdio startup messages are written to stderr synchronously before the process exits, so the reason is not lost (#1034).
+- `manage_project_sessions_uxp` `create`, `save_as` and `branch_copies` can write a new `.prproj` file inside the approved UXP workspace folder. The parent folder must exist and pass the canonical check, the file name is validated, and a destination counts as new only when the host reports it absent. Refusals before any Premiere write, including a missing `confirm_external_write`, report `not_applied` and no longer require operation recovery (#1036).
+
+## [1.32.0] - 2026-12-01
+
+### Added
+
+- `move_clip` moves linked clips together and verifies every member; `include_linked: false` moves only the selected clip and checks that its partners stayed put (#999).
+- `add_title` accepts named text fields, lists the template's fields and flags text left at its default (#1000).
+- The CEP panel has an experimental agent chat, off by default, that runs a signed-in Claude Code or Codex command-line tool (#989). Grok is not offered, because its isolation from the user's other MCP servers is unverified. Its scripts load only after you turn it on. It needs the matching installed server version, downloads nothing, and limits that server to `inspect,edit` authority. It can edit the open project without asking first. A feature tour introduces it and can be replayed from Settings.
+
+### Changed
+
+- Stop in the CEP panel is saved in the private bridge folder. The visible panel and the headless engine both honour it, including after a reload, until you select Start. Start/Stop is available on every panel tab.
+- `add_caption_graphics` now refuses, before it removes or imports anything, when another clip overlaps the captions or sits anywhere later on the track. A template's default length is unknown until it is imported and has no upper bound (#996). Use an empty video track.
+
+### Fixed
+
+- `set_source_in_out` and `inspect_unique_object_identity_uxp` no longer advertise a top-level `anyOf` or `oneOf`, which made Anthropic reject every Claude Code request. The handlers enforce the same rules, and a test checks the listed schemas (#1030).
+- Markers past about 1:05:37 keep exact decimal tick values, and marker names, comments and colours are written before the tick check (#1020).
+- The Windows ancestor check ignores `Delete` on a volume root, which cannot be deleted or renamed. `DeleteSubdirectoriesAndFiles`, `ChangePermissions` and `TakeOwnership` on the root, and `Delete` on every other ancestor, are still refused (#1010).
+- A Media Encoder still capture restores sequence In/Out points to unset when they were unset before. If the host rejects the unset value, their previous bounds are written and reported. This does not explain why the capture wrote no frames on Premiere 27 (#994).
+- `transcribe_audio` no longer uploads the source file when Channel Volume or Panner changes, has keyframes or cannot be read (#1006).
+- An audio transition is reported as `not_applied` only when the transitions and undo position are confirmed unchanged (#1001).
+- Confirmed pre-write refusals are reported as `not_applied`, so they no longer lock later edits, in: clipboard attribute copies (#1029), `unnest_sequence` (#1028), media imports (#1027), `set_clip_properties` (#1026), effects (#1025), `add_transition` (#1018), `delete_track` (#1017), `add_transition_to_clip` (#1014), and `ripple_delete`, including inside edit plans (#1011).
+- `unnest_sequence` finishes its read-only checks before it tests source ranges, and reports an unknown outcome, not `not_applied`, if source marks could not be restored.
+- UXP connection guidance points to the UXP panel and explains the port shared by two Claude Desktop copies. The authenticated handoff added in 1.31.0 still moves the panel to the copy that needs it; commands are not relayed between copies (#992, #993).
+- A stdio server that refuses its bridge directory at startup now prints the reason on stderr (`Bridge directory check failed; refusing to start: ...`) instead of only `Fatal error: Error`, and still exits without using the directory (#1010).
+- `export_sequence_review_frames`, `export_sequence_marker_review_frames` and the clip review-frames tool keep each frame's failure reason and capture notes (QE, Media Encoder) when no frame was written, instead of returning only "Premiere did not write any review frames" (#994).
+
+### Dependencies
+
+- `posthog-node` 6.0.6, plus grouped minor and patch updates (#1023, #1024).
+
+### Verification boundary
+
+- Automated checks cover package behavior only. No live Premiere Pro or After Effects host was run for this release, on Windows or macOS. The agent chat has not been run inside Premiere Pro.
+- Client install pins and the README latest-published heading stay on verified npm `1.31.0` until `1.32.0` is published.
 
 ## [1.31.0] - 2026-11-11
 

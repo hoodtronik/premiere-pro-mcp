@@ -117,12 +117,15 @@ function __writeClipSpan(item, startTicks, endTicks) {
   var wantedStart = parseFloat(startTicks);
   var wantedEnd = parseFloat(endTicks);
   if (!(wantedEnd > wantedStart)) throw new Error("clip span must end after it starts");
+  var startDigits = __tickDigits(wantedStart);
+  var endDigits = __tickDigits(wantedEnd);
+  if (!startDigits || !endDigits) throw new Error("clip span ticks are not valid");
   if (wantedStart > parseFloat(item.start.ticks)) {
-    item.end = String(wantedEnd);
-    item.start = String(wantedStart);
+    item.end = endDigits;
+    item.start = startDigits;
   } else {
-    item.start = String(wantedStart);
-    item.end = String(wantedEnd);
+    item.start = startDigits;
+    item.end = endDigits;
   }
 }
 
@@ -517,7 +520,9 @@ function __overwriteRangeOnTrack(track, item, startTicks, inTicks, outTicks, med
     return { ok: false, attempted: false, marksRestored: restore(), error: "Premiere did not apply the source In/Out range to project item " + item.name };
   }
   var at = new Time();
-  at.ticks = String(startTicks);
+  if (!__setTimeTicks(at, startTicks)) {
+    return { ok: false, attempted: false, marksRestored: restore(), error: "Overwrite start time is not a valid tick value" };
+  }
   try {
     track.overwriteClip(item, at);
   } catch (eOverwrite) {
@@ -539,8 +544,12 @@ function __overwriteItemOnRequestedTracks(seq, item, startTicks, videoTrackIndex
     if (!seq || typeof seq.overwriteClip !== "function") {
       return { ok: false, attempted: false, error: "Sequence.overwriteClip is unavailable on this Premiere build." };
     }
+    var overwriteDigits = __tickDigits(startTicks);
+    if (!overwriteDigits) {
+      return { ok: false, attempted: false, error: "Overwrite start time is not a valid tick value" };
+    }
     try {
-      seq.overwriteClip(item, String(startTicks), videoTrackIndex, audioTrackIndex);
+      seq.overwriteClip(item, overwriteDigits, videoTrackIndex, audioTrackIndex);
     } catch (eOverwrite) {
       return { ok: false, attempted: true, error: "Sequence.overwriteClip failed: " + eOverwrite.toString() };
     }
@@ -551,7 +560,9 @@ function __overwriteItemOnRequestedTracks(seq, item, startTicks, videoTrackIndex
     return { ok: false, attempted: false, error: "Track.overwriteClip is unavailable on this Premiere build" };
   }
   var at = new Time();
-  at.ticks = String(startTicks);
+  if (!__setTimeTicks(at, startTicks)) {
+    return { ok: false, attempted: false, error: "Overwrite start time is not a valid tick value" };
+  }
   try {
     track.overwriteClip(item, at);
   } catch (eTrackOverwrite) {
@@ -1976,9 +1987,9 @@ function __qeTimecodeForTicks(seq, ticks) {
   var displayFormat = 100;
   try { displayFormat = seq.getSettings().videoDisplayFormat; } catch (e) {}
   try {
-    var fr = new Time(); fr.ticks = String(tb);
-    var t = new Time(); t.ticks = String(frameTicks);
-    if (typeof t.getFormatted === "function") {
+    var fr = new Time();
+    var t = new Time();
+    if (__setTimeTicks(fr, tb) && __setTimeTicks(t, frameTicks) && typeof t.getFormatted === "function") {
       return { timecode: t.getFormatted(fr, displayFormat), frame: frameIdx };
     }
   } catch (e2) {}
@@ -2009,6 +2020,15 @@ function __sequenceMarkWriteSeconds(seq, ticks, restoring) {
   return ((restoring ? Math.round(samples) : Math.ceil(samples)) + 0.25) / hz;
 }
 
+function __sequenceMarkUnset(seq, isIn) {
+  try {
+    var value = isIn ? seq.getInPoint() : seq.getOutPoint();
+    if (value === null || value === undefined || value === "") return false;
+    var seconds = Number(value);
+    return isFinite(seconds) && seconds <= -399999;
+  } catch (markReadError) { return false; }
+}
+
 function __exportStillFrame(outputPath, ticks) {
   var seq = app.project.activeSequence;
   if (!seq) return { ok: false, error: "No active sequence", notes: [] };
@@ -2016,11 +2036,15 @@ function __exportStillFrame(outputPath, ticks) {
   var notes = [];
   var restorationFailure = null;
   var atTicks = ticks;
-  if (!atTicks) {
+  // Only an omitted time (null or undefined) means "the playhead". A time that was
+  // given but could not be converted (see __requestedTickDigits) is refused.
+  if (atTicks === null || atTicks === undefined) {
     try { atTicks = seq.getPlayerPosition().ticks; } catch (e) { atTicks = "0"; }
   }
 
-  if (!isFinite(Number(atTicks)) || Number(atTicks) < 0) return { ok: false, error: "Still-frame export requires finite non-negative ticks", notes: notes };
+  if (atTicks === "" || !isFinite(Number(atTicks)) || Number(atTicks) < 0) return { ok: false, notApplied: true, error: "Still-frame export requires a finite non-negative time; nothing was exported", notes: notes };
+  atTicks = __tickDigits(atTicks);
+  if (!atTicks) return { ok: false, notApplied: true, error: "Still-frame export requires a finite non-negative time; nothing was exported", notes: notes };
 
   var dot = outputPath.lastIndexOf(".");
   var slash = Math.max(outputPath.lastIndexOf("/"), outputPath.lastIndexOf("\\\\"));
@@ -2144,6 +2168,10 @@ function __exportStillFrame(outputPath, ticks) {
       notes.push("AME: no " + (wantJpeg ? "JPEG" : "PNG") + " still preset found on disk");
     } else {
       var savedIn = null, savedOut = null;
+      // The Time getters can report sequence bounds for a mark that was never
+      // set. Writing those back would leave explicit marks (issue 994), so
+      // record the unset state from the seconds getters (-400000 when unset).
+      var inWasUnset = __sequenceMarkUnset(seq, true), outWasUnset = __sequenceMarkUnset(seq, false);
       try {
         savedIn = seq.getInPointAsTime().ticks;
         savedOut = seq.getOutPointAsTime().ticks;
@@ -2173,6 +2201,7 @@ function __exportStillFrame(outputPath, ticks) {
         var startTicks = parseFloat(atTicks);
         if (!isFinite(frameTicks) || frameTicks <= 0 || !isFinite(startTicks) || startTicks < 0) return { ok: false, error: "Still-frame export requires a readable finite sequence frame grid and requested ticks", notes: notes };
         var ameMutatedMarks = false;
+        var inUnsetRestored = false, outUnsetRestored = false;
         var temporaryIn = String(savedIn), temporaryOut = String(savedOut);
         var guardedSequenceId = String(seq.sequenceID);
         if (destinationExisted || new File(outputPath).exists) amePath = qeBase + "-ame" + ext;
@@ -2196,11 +2225,21 @@ function __exportStillFrame(outputPath, ticks) {
           if (!currentSequence || String(currentSequence.sequenceID) !== guardedSequenceId || currentIn !== temporaryIn || currentOut !== temporaryOut) {
             restorationFailure = "Media Encoder still export observed a concurrent sequence/mark change; automatic restoration was refused. Inspect current sequence marks before continuing.";
           } else {
-            try { seq.setInPoint(__sequenceMarkWriteSeconds(seq, savedIn, true)); } catch (eIn) { restorationFailure = "Media Encoder still export could not restore sequence In point."; }
-            try { seq.setOutPoint(__sequenceMarkWriteSeconds(seq, savedOut, true)); } catch (eOut) { restorationFailure = "Media Encoder still export could not restore sequence Out point."; }
+            // Hosts that reject the unset value keep the bounds restore below.
+            if (inWasUnset) { try { seq.setInPoint(-400000); } catch (eUnsetIn) {} }
+            if (outWasUnset) { try { seq.setOutPoint(-400000); } catch (eUnsetOut) {} }
+            inUnsetRestored = inWasUnset && __sequenceMarkUnset(seq, true);
+            outUnsetRestored = outWasUnset && __sequenceMarkUnset(seq, false);
+            if ((inWasUnset && !inUnsetRestored) || (outWasUnset && !outUnsetRestored)) notes.push("AME: an unset sequence in/out point could not be cleared again, so its previous bounds were written");
+            if (!inUnsetRestored) try { seq.setInPoint(__sequenceMarkWriteSeconds(seq, savedIn, true)); } catch (eIn) { restorationFailure = "Media Encoder still export could not restore sequence In point."; }
+            if (!outUnsetRestored) try { seq.setOutPoint(__sequenceMarkWriteSeconds(seq, savedOut, true)); } catch (eOut) { restorationFailure = "Media Encoder still export could not restore sequence Out point."; }
             var finallyIn = null, finallyOut = null;
             try { finallyIn = String(seq.getInPointAsTime().ticks); finallyOut = String(seq.getOutPointAsTime().ticks); } catch (eFinally) {}
-            if (finallyIn === null || finallyOut === null || isNaN(parseFloat(finallyIn)) || isNaN(parseFloat(finallyOut)) || Math.abs(parseFloat(finallyIn) - parseFloat(savedIn)) > __TICK_MATCH_TOL || Math.abs(parseFloat(finallyOut) - parseFloat(savedOut)) > __TICK_MATCH_TOL) restorationFailure = "Media Encoder still export left sequence in/out points unrestored; inspect marks or Undo before continuing.";
+            inUnsetRestored = inUnsetRestored && __sequenceMarkUnset(seq, true);
+            outUnsetRestored = outUnsetRestored && __sequenceMarkUnset(seq, false);
+            var inMatches = inUnsetRestored || (finallyIn !== null && Math.abs(parseFloat(finallyIn) - parseFloat(savedIn)) <= __TICK_MATCH_TOL);
+            var outMatches = outUnsetRestored || (finallyOut !== null && Math.abs(parseFloat(finallyOut) - parseFloat(savedOut)) <= __TICK_MATCH_TOL);
+            if (!inMatches || !outMatches) restorationFailure = "Media Encoder still export left sequence in/out points unrestored; inspect marks or Undo before continuing.";
           }
         }
         // Premiere 26.x setters can throw or silently no-op. A still file is
@@ -2210,9 +2249,9 @@ function __exportStillFrame(outputPath, ticks) {
           try { restoredIn = seq.getInPointAsTime().ticks; } catch (eRi) {}
           try { restoredOut = seq.getOutPointAsTime().ticks; } catch (eRo) {}
           var restoreTol = ((frameTicks && !isNaN(frameTicks)) ? frameTicks : (TICKS_PER_SECOND / 24)) / 1000;
-          var inRestored = restoredIn != null && !isNaN(parseFloat(restoredIn))
+          var inRestored = inUnsetRestored || restoredIn != null && !isNaN(parseFloat(restoredIn))
             && Math.abs(parseFloat(restoredIn) - parseFloat(savedIn)) <= restoreTol;
-          var outRestored = restoredOut != null && !isNaN(parseFloat(restoredOut))
+          var outRestored = outUnsetRestored || restoredOut != null && !isNaN(parseFloat(restoredOut))
             && Math.abs(parseFloat(restoredOut) - parseFloat(savedOut)) <= restoreTol;
           if (!inRestored || !outRestored) {
             __stillFrameRecoveryRequired = true;
@@ -2295,17 +2334,85 @@ function __clipKeyframeBase(clip) {
 }
 
 // Marker setters accept seconds on some hosts; Time getters may be detached.
+// Canonical decimal tick string. ExtendScript Number.toFixed(0)/toString switch
+// to scientific notation at 1e15 (live 26.5.3, ~1:05:37), so exact-tick compares
+// against Premiere's decimal Time.ticks fail and writes can store "1.1e+15".
+// Absolute Time values are never negative, so __tickDigits returns null for a
+// negative, blank, null or non-finite value and every Time writer refuses it.
+// Only relative move deltas may use __signedTickDigits.
+function __tickDigits(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    var text = String(value).replace(/^\\s+|\\s+$/g, "");
+    if (text === "") return null;
+    if (/^\\d+$/.test(text)) return text.replace(/^0+/, "") || "0";
+  }
+  var n = Math.round(Number(value));
+  if (!isFinite(n) || n < 0) return null;
+  if (n === 0) return "0";
+  var digits = "";
+  var remaining = n;
+  while (remaining > 0) {
+    var next = Math.floor(remaining / 10);
+    var digit = Math.round(remaining - next * 10);
+    if (digit === 10) { digit = 0; next += 1; }
+    if (digit < 0) digit = 0;
+    digits = String(digit) + digits;
+    remaining = next;
+  }
+  return digits;
+}
+// Signed decimal ticks for relative deltas (TrackItem.move). Never use it for
+// an absolute position, in/out point or start/end write.
+function __signedTickDigits(value) {
+  if (value === null || value === undefined) return null;
+  var magnitude;
+  if (typeof value === "string") {
+    var signedText = String(value).replace(/^\\s+|\\s+$/g, "");
+    if (/^-\\d+$/.test(signedText)) {
+      magnitude = __tickDigits(signedText.substring(1));
+      return magnitude === null ? null : (magnitude === "0" ? "0" : "-" + magnitude);
+    }
+    return __tickDigits(signedText);
+  }
+  var n = Math.round(Number(value));
+  if (!isFinite(n)) return null;
+  if (n >= 0) return __tickDigits(n);
+  magnitude = __tickDigits(-n);
+  return magnitude === null ? null : (magnitude === "0" ? "0" : "-" + magnitude);
+}
+function __secondsToTickDigits(seconds) {
+  return __tickDigits(__secondsToTicks(seconds));
+}
+// For a time the caller supplied: never null, so it cannot be mistaken for an
+// omitted time. Invalid or negative seconds become "invalid", which every
+// absolute-time consumer refuses.
+function __requestedTickDigits(seconds) {
+  var digits = __secondsToTickDigits(seconds);
+  return digits === null ? "invalid" : digits;
+}
+// Absolute Time write: refuses negative or invalid ticks without touching time.
+function __setTimeTicks(time, ticks) {
+  var digits = __tickDigits(ticks);
+  if (!digits) return false;
+  time.ticks = digits;
+  return true;
+}
+// Relative delta Time write for TrackItem.move only.
+function __setSignedTimeTicks(time, ticks) {
+  var digits = __signedTickDigits(ticks);
+  if (!digits) return false;
+  time.ticks = digits;
+  return true;
+}
 function __markerStoredTicks(marker, field) {
   try {
-    var text = String(marker[field].ticks).replace(/^\\s+|\\s+$/g, "");
-    if (!/^\\d+$/.test(text)) return null;
-    return text.replace(/^0+/, "") || "0";
+    return __tickDigits(String(marker[field].ticks));
   } catch (readMarkerTimeError) { return null; }
 }
 function __setMarkerTick(marker, field, ticks) {
-  var numeric = Number(ticks);
-  if (!isFinite(numeric) || numeric < 0) return false;
-  var wanted = Math.round(numeric).toFixed(0);
+  var wanted = __tickDigits(ticks);
+  if (wanted === null) return false;
   if (__markerStoredTicks(marker, field) === wanted) return true;
   try { marker[field].ticks = wanted; } catch (markerTickWriteError) {}
   if (__markerStoredTicks(marker, field) === wanted) return true;
@@ -2331,9 +2438,11 @@ function __setMarkerRangeTicks(marker, startTicks, endTicks) {
   return { ok: ok, startTicks: __markerStoredTicks(marker, "start"), endTicks: __markerStoredTicks(marker, "end") };
 }
 
+// Returns null when the media tick is negative or invalid; callers must refuse
+// before any host write.
 function __clipKeyTime(base, clipSeconds) {
   var time = new Time();
-  time.ticks = String(base.inTicks + __secondsToTicks(clipSeconds));
+  if (!__setTimeTicks(time, base.inTicks + __secondsToTicks(clipSeconds))) return null;
   return time;
 }
 
@@ -2355,6 +2464,7 @@ function __isEmptyKeyList(prop, keys) {
 
 // The stored key within 0.01s of a time, or null.
 function __findKeyNear(prop, time, strict) {
+  if (!time) return null;
   var keys = null;
   try { keys = prop.getKeys(); } catch (eKeys) { if (strict) throw eKeys; }
   if (strict && !__isEmptyKeyList(prop, keys) && (!keys || typeof keys.length !== "number" || !isFinite(keys.length) || keys.length < 0 || Math.floor(keys.length) !== keys.length)) throw new Error("Invalid key-list readback");
@@ -2677,8 +2787,35 @@ function __undoStepsResult(outcome, doneKey) {
   return __result(summary);
 }
 
-// Linked partners of a clip on other tracks (its synced audio for a video
-// clip, and vice versa). getLinkedItems() returns null for unlinked clips.
+// A readable null (or an empty/self-only collection) means unlinked.
+// Missing or malformed evidence must never be treated as a singleton.
+function __linkedClipIds(clip) {
+  var id = clip.nodeId;
+  if (typeof id !== "string" || !id.length || typeof clip.getLinkedItems !== "function") throw new Error("Linked clip identity or accessor is unavailable");
+  var items = clip.getLinkedItems();
+  if (items === null) return [];
+  var count = items && items.numItems;
+  if (typeof count !== "number" || !isFinite(count) || count < 0 || Math.floor(count) !== count || count > 256) throw new Error("Linked collection is unreadable");
+  var ids = [], seen = {};
+  for (var i = 0; i < count; i++) {
+    var member = items[i], memberId = member && member.nodeId;
+    if (typeof memberId !== "string" || !memberId.length || seen["$" + memberId]) throw new Error("Linked member identity is unreadable or duplicated");
+    seen["$" + memberId] = true;
+    if (memberId !== id) ids.push(memberId);
+  }
+  return ids;
+}
+
+function __unlinkedClipGuard(clip) {
+  try {
+    if (!__linkedClipIds(clip).length) return null;
+  } catch (linkError) {
+    return __refuse("Could not prove the live clip is unlinked; inspect and preview again. " + String(linkError));
+  }
+  return __refuse("Expected an unlinked clip but live linked partners were found; inspect and preview again.");
+}
+
+// Linked partners on other tracks (for example synced audio for video).
 function __linkedPartnerClips(result) {
   var partners = [];
   var linked = null;
@@ -2859,7 +2996,8 @@ function __transitionSnapshot(track) {
   }
   return result;
 }
-function __transitionEditGuard(seq, scopes) {
+function __transitionEditGuard(seq, scopes, reportError) {
+  var fail = reportError || __error;
   var affected = [], seen = {};
   try {
     for (var si = 0; si < scopes.length; si++) {
@@ -2873,9 +3011,9 @@ function __transitionEditGuard(seq, scopes) {
       }
     }
   } catch (transitionReadError) {
-    return __error("Transition safety could not be inspected; no edit was attempted. Inspect the track in Premiere before retrying. " + String(transitionReadError), { mutationOutcome: "not_applied", timelineChanged: false, mutationAttempted: false, transitionsAffected: null });
+    return fail("Transition safety could not be inspected; no edit was attempted. Inspect the track in Premiere before retrying. " + String(transitionReadError), { mutationOutcome: "not_applied", timelineChanged: false, mutationAttempted: false, transitionsAffected: null });
   }
-  if (affected.length) return __error("The edit could strand an attached transition. Use remove_transition for the listed indices, or edit the transition in Premiere, then inspect and retry; nothing changed.", { mutationOutcome: "not_applied", timelineChanged: false, mutationAttempted: false, transitionsAffected: affected });
+  if (affected.length) return fail("The edit could strand an attached transition. Use remove_transition for the listed indices, or edit the transition in Premiere, then inspect and retry; nothing changed.", { mutationOutcome: "not_applied", timelineChanged: false, mutationAttempted: false, transitionsAffected: affected });
   return null;
 }
 
@@ -2999,7 +3137,10 @@ function __insertClipHonoringSyncLock(seq, item, timeTicks, videoTrackIndex, aud
   if (!audioTrack) return { ok: false, error: "Audio track index " + aTrackIndex + " is out of range" };
 
   var insertTicks = parseFloat(timeTicks);
-  if (isNaN(insertTicks)) return { ok: false, error: "Insert time is not a valid tick value" };
+  // Resolve the exact decimal tick string before any razor or insert so an
+  // invalid or negative time is a refusal with no host writes.
+  var insertDigits = isNaN(insertTicks) ? null : __tickDigits(timeTicks);
+  if (!insertDigits) return { ok: false, error: "Insert refused; nothing was changed. Insert time is not a valid non-negative tick value" };
 
   if (!targetOnly) {
     var activeSeq = null;
@@ -3175,7 +3316,7 @@ function __insertClipHonoringSyncLock(seq, item, timeTicks, videoTrackIndex, aud
     if (lk) lockedList.push(parts[pi].type + " track " + parts[pi].index);
   }
   if (lockedList.length) {
-    return { ok: false, error: "Insert refused; nothing was changed. These tracks must shift but are locked: " + lockedList.join(", ") + ". Unlock them or use scope 'target_tracks' (which will desync other tracks)." };
+    return { ok: false, refusedBeforeChange: true, error: "Insert refused; nothing was changed. These tracks must shift but are locked: " + lockedList.join(", ") + ". Unlock them or use scope 'target_tracks' (which will desync other tracks)." };
   }
 
   var shiftPlan = [];
@@ -3310,7 +3451,7 @@ function __insertClipHonoringSyncLock(seq, item, timeTicks, videoTrackIndex, aud
     : "";
 
   try {
-    seq.insertClip(item, String(timeTicks), vTrackIndex, aTrackIndex);
+    seq.insertClip(item, insertDigits, vTrackIndex, aTrackIndex);
   } catch (insErr) {
     return { ok: false, changed: true, error: "Premiere rejected Sequence.insertClip" + afterRazorNote + ". The timeline may be partially changed: " + insErr.toString() };
   }
@@ -3571,7 +3712,10 @@ function __captureRestorationReceipt(data) {
 function __readUndoIndex() {
   try {
     app.enableQE();
-    var v = Number(qe.project.undoStackIndex());
+    var index = qe.project.undoStackIndex();
+    if (typeof index !== "number" && typeof index !== "string") return null;
+    if (typeof index === "string" && !index.replace(/^\\s+|\\s+$/g, "")) return null;
+    var v = Number(index);
     return isFinite(v) ? v : null;
   } catch (eUndoIdx) {
     return null;

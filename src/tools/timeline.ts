@@ -3,6 +3,7 @@ import { prepareAdjacentMediaBounds } from "./adjacent-media-bounds.js";
 import { probeMediaDurationTicks } from "./media-evidence.js";
 import { rippleDeleteScriptBody } from "./ripple-delete-script.js";
 import { rippleTimeoutMs } from "./ripple-timeout.js";
+import { moveClipScript, type MoveClipArgs } from "./move-clip-script.js";
 import { buildToolScript, escapeForExtendScript } from "../bridge/script-builder.js";
 import { sendCommand, BridgeOptions } from "../bridge/file-bridge.js";
 
@@ -89,7 +90,7 @@ const KEYFRAME_SCAN_HELPERS = `
 const HOLD_LAST_VALUE_HELPERS = `
           function __holdTime(ticks) {
             var holdTimeValue = new Time();
-            holdTimeValue.ticks = String(Math.round(ticks));
+            if (!__setTimeTicks(holdTimeValue, ticks)) throw new Error("hold keyframe time is not a valid non-negative tick value");
             return holdTimeValue;
           }
           function __holdValueKind(property, value) {
@@ -234,6 +235,9 @@ const HOLD_LAST_VALUE_HELPERS = `
               try {
                 var target = item.components[planned.component].properties[planned.property];
                 if (!target || String(target.displayName) !== planned.name) throw new Error("parameter identity changed during the trim");
+                // Validate both edge clocks before the first key write.
+                __holdTime(oldEdgeTicks);
+                __holdTime(newEdgeTicks);
                 if (planned.mode === "anchor_old_and_new_edge") {
                   target.addKey(__holdTime(oldEdgeTicks));
                   target.setValueAtKey(__holdTime(oldEdgeTicks), planned.value, true);
@@ -334,8 +338,9 @@ export function getTimelineTools(
           if (!seq) return __refuse("No active sequence");
           var item = __findProjectItem("${escapeForExtendScript(args.item_id)}");
           if (!item) return __refuse("Project item not found: ${escapeForExtendScript(args.item_id)}");
-          var startTicks = __secondsToTicks(${startSeconds}).toString();
+          var startTicks = __secondsToTickDigits(${startSeconds});
           var outcome = __insertClipHonoringSyncLock(seq, item, startTicks, ${trackIndex}, ${audioTrackIndex}, "${scope}");
+          if (!outcome.ok && outcome.refusedBeforeChange) return __refuse(outcome.error);
           if (!outcome.ok) return __error(outcome.error, outcome.changed ? { timelineChanged: true, outcome: "committed_unverified", verified: false, displacedTails: outcome.displacedTails, placedOn: outcome.placedOn } : null);
           var payload = {
             added: true,
@@ -443,7 +448,7 @@ export function getTimelineTools(
     },
 
     move_clip: {
-      description: "Refuses attached transitions or unreadable transition collections before structural edits; inspect transitionsAffected and use remove_transition first. EXPERIMENTAL (undocumented QE DOM for track changes): Move a clip to a new position on the timeline; optional track moves use Premiere's QE API and may not work on every version.",
+      description: "Move a clip in time, including its linked partners by default. A linked move applies one frame-snapped displacement and verifies each member's timeline and source ranges. Refuses occupied destinations and affected or unreadable transitions. Optional track changes require a proven unlinked clip and use the experimental QE DOM.",
       parameters: {
         type: "object" as const,
         properties: {
@@ -453,191 +458,31 @@ export function getTimelineTools(
           },
           new_start_seconds: {
             type: "number",
-            description: "New start time in seconds",
+            minimum: 0,
+            description: "Requested timeline start in seconds. Linked moves preserve each member's offset from the sequence frame grid.",
           },
           new_track_index: {
             type: "number",
-            description: "Optional new track index to move the clip to",
+            description: "Optional new track index for an unlinked clip",
+          },
+          include_linked: {
+            type: "boolean",
+            description: "Move linked partners too (default true). False requests a target-only move and warns if Premiere moves a partner anyway.",
           },
         },
         required: ["node_id", "new_start_seconds"],
       },
-      handler: async (args: { node_id: string; new_start_seconds: number; new_track_index?: number }) => {
+      handler: async (args: MoveClipArgs) => {
         if (!Number.isFinite(args.new_start_seconds) || args.new_start_seconds < 0) {
           return { success: false, error: "new_start_seconds must be finite and non-negative timeline seconds." };
         }
-        if (args.new_track_index !== undefined && (!Number.isInteger(args.new_track_index) || args.new_track_index < 0)) {
+        if (args.new_track_index !== undefined && (!Number.isSafeInteger(args.new_track_index) || args.new_track_index < 0)) {
           return { success: false, error: "new_track_index must be a non-negative integer." };
         }
-        const nodeId = escapeForExtendScript(args.node_id);
-        const script = buildToolScript(`
-          var result = __findClip("${nodeId}");
-          if (!result) return __refuse("Clip not found: ${nodeId}");
-
-          var clip = result.clip;
-          var clipName = clip.name;
-
-          // Snap both visible edges to the active sequence frame grid.
-          var seq = app.project.activeSequence;
-          var frameTicks = seq && seq.timebase ? parseFloat(seq.timebase) : NaN;
-          if (!isFinite(frameTicks) || frameTicks <= 0) return __refuse("The active sequence frame grid could not be read; no move was attempted.");
-
-          // Capture the visible span and source range as tick strings before any
-          // write. Premiere can mutate the same Time instance on write, so never
-          // keep the object references. A move must preserve both the duration
-          // and the source in/out points; anything else is a trim or a stretch.
-          var originalStartTicks = String(clip.start.ticks);
-          var originalEndTicks = String(clip.end.ticks);
-          var originalInPointTicks = String(clip.inPoint.ticks);
-          var originalOutPointTicks = String(clip.outPoint.ticks);
-          var spanTicks = parseFloat(originalEndTicks) - parseFloat(originalStartTicks);
-          if (!(spanTicks > 0)) return __refuse("Clip has an empty or inverted timeline range; move was not attempted.");
-          if (Math.abs(parseFloat(originalStartTicks) / frameTicks - Math.round(parseFloat(originalStartTicks) / frameTicks)) > 0.001 ||
-              Math.abs(parseFloat(originalEndTicks) / frameTicks - Math.round(parseFloat(originalEndTicks) / frameTicks)) > 0.001 ||
-              Math.abs(spanTicks / frameTicks - Math.round(spanTicks / frameTicks)) > 0.001) {
-            return __refuse("The clip's existing start, end or duration is off the active sequence frame grid. Repair it in Premiere before moving; no change was attempted.");
-          }
-
-          var requestedStartTicks = __secondsToTicks(${args.new_start_seconds});
-          var newStartTicks = __snapSequenceTicks(seq, requestedStartTicks);
-          var newEndTicks = newStartTicks + spanTicks;
-          var transitionFailure = __transitionEditGuard(seq, [
-            { type: result.trackType, index: result.trackIndex, start: Number(clip.start.ticks), end: Number(clip.end.ticks) },
-            { type: result.trackType, index: ${args.new_track_index ?? "result.trackIndex"}, start: newStartTicks, end: newEndTicks }
-          ]);
-          if (transitionFailure) return transitionFailure;
-
-          ${args.new_track_index !== undefined ? `
-          // The track change is attempted before the start time is written, so
-          // a failure here leaves the clip completely untouched rather than
-          // repositioned-but-not-moved.
-          var targetTracks = result.trackType === "video" ? seq.videoTracks : seq.audioTracks;
-          if (${args.new_track_index} >= targetTracks.numTracks) {
-            return __refuse("Track index ${args.new_track_index} is out of range: the sequence has " + targetTracks.numTracks + " " + result.trackType + " track(s).");
-          }
-
-          // TrackItem has no DOM moveToTrack; only the QE clip exposes one.
-          app.enableQE();
-          var qeSeq = qe.project.getActiveSequence();
-          if (!qeSeq) return __refuse("No active sequence (QE); cannot change track.");
-          var qeTrack = result.trackType === "video"
-            ? qeSeq.getVideoTrackAt(result.trackIndex)
-            : qeSeq.getAudioTrackAt(result.trackIndex);
-          if (!qeTrack) return __refuse("QE track not found; cannot change track.");
-
-          // QE item indices count gaps ("Empty" items) alongside clips, so the
-          // DOM clip index does not map onto getItemAt. Match on start time.
-          var qeClip = null;
-          var wantStart = parseFloat(clip.start.ticks);
-          for (var qi = 0; qi < qeTrack.numItems; qi++) {
-            var cand = qeTrack.getItemAt(qi);
-            if (!cand || String(cand.type) !== "Clip") continue;
-            if (Math.abs(parseFloat(cand.start.ticks) - wantStart) < 1) { qeClip = cand; break; }
-          }
-          if (!qeClip) return __refuse("Could not locate the clip among the QE track's items; cannot change track.");
-
-          // QE moveToTrack takes track *deltas*, not an absolute index.
-          var videoDelta = result.trackType === "video" ? (${args.new_track_index} - result.trackIndex) : 0;
-          var audioDelta = result.trackType === "audio" ? (${args.new_track_index} - result.trackIndex) : 0;
-          try {
-            qeClip.moveToTrack(videoDelta, audioDelta, "0", false);
-          } catch (moveErr) {
-            return __error("Could not move the clip to track ${args.new_track_index}: the QE moveToTrack API rejected the call (" + moveErr.toString() + "). This is a known QE limitation on Premiere Pro 26.x (confirmed on 26.2.2). The clip was left untouched — call move_clip without new_track_index to reposition it in time.");
-          }
-          var afterMove = __findClip("${nodeId}");
-          if (!afterMove) return __error("Clip ${nodeId} could not be found after the track move; the timeline may be in an unexpected state.");
-          if (afterMove.trackIndex !== ${args.new_track_index}) {
-            return __error("Premiere did not move the clip to track ${args.new_track_index}; it is still on track " + afterMove.trackIndex + ", so the start time was not written. Structural clip edits are known to no-op on some Premiere Pro 26.x installations (confirmed on 26.2.2).");
-          }
-          // moveToTrack can rewrite end independently of start (#550). Re-assert
-          // the original span before verifying, then fail closed if it did not hold.
-          if (String(afterMove.clip.start.ticks) !== originalStartTicks || String(afterMove.clip.end.ticks) !== originalEndTicks) {
-            try {
-              __writeClipSpan(afterMove.clip, originalStartTicks, originalEndTicks);
-            } catch (spanErr) {
-              return __error("Premiere changed the clip's timeline range during the track move and it could not be restored (" + spanErr.toString() + "). Use Undo and retry in the Premiere UI.");
-            }
-            afterMove = __findClip("${nodeId}");
-            if (!afterMove) return __error("Clip ${nodeId} could not be found after restoring its timeline range; the timeline may be in an unexpected state.");
-          }
-          var afterMoveStartTicks = String(afterMove.clip.start.ticks);
-          var afterMoveEndTicks = String(afterMove.clip.end.ticks);
-          if (parseFloat(afterMoveStartTicks) >= parseFloat(afterMoveEndTicks)) {
-            return __error("Premiere left clip ${nodeId} with an inverted or empty timeline range after the track move. Use Undo and retry in the Premiere UI.");
-          }
-          if (Math.abs((parseFloat(afterMoveEndTicks) - parseFloat(afterMoveStartTicks)) - spanTicks) > 1) {
-            return __error("Premiere changed the clip duration during the track move. Use Undo and retry in the Premiere UI.");
-          }
-          clip = afterMove.clip;
-          ` : ""}
-
-          // Writing start alone leaves end in place on Premiere Pro 26.x, which
-          // stretches (earlier move) or trims (later move) the clip instead of
-          // moving it. Write both edges in the order that keeps start < end.
-          try {
-            __writeClipSpan(clip, newStartTicks, newEndTicks);
-          } catch (moveWriteErr) {
-            return __error("Premiere rejected the timeline move (" + moveWriteErr.toString() + "). Inspect the clip; if only one edge moved, use Undo to restore it.");
-          }
-
-          // Re-find the clip rather than trusting the original reference, which
-          // can go stale once the clip changes track.
-          var after = __findClip("${nodeId}");
-          if (!after) return __error("Clip ${nodeId} could not be found after the move; the timeline may be in an unexpected state.");
-
-          var actualStart = __ticksToSeconds(after.clip.start.ticks);
-          var actualEnd = __ticksToSeconds(after.clip.end.ticks);
-          var moveDrift = [];
-          var actualStartTicks = parseFloat(after.clip.start.ticks);
-          var actualEndTicks = parseFloat(after.clip.end.ticks);
-          if (Math.abs(actualStartTicks - newStartTicks) > frameTicks / 1000 || Math.abs(actualStartTicks / frameTicks - Math.round(actualStartTicks / frameTicks)) > 0.001) {
-            moveDrift.push("requested start ${args.new_start_seconds}s, read back " + actualStart + "s");
-          }
-          if (Math.abs(actualEndTicks / frameTicks - Math.round(actualEndTicks / frameTicks)) > 0.001) moveDrift.push("the clip end read back off the active sequence frame grid");
-          if (Math.abs((actualEndTicks - actualStartTicks) - spanTicks) > frameTicks / 1000) {
-            moveDrift.push("visible duration changed from " + __ticksToSeconds(spanTicks) + "s to " + (actualEnd - actualStart) + "s");
-          }
-          if (String(after.clip.inPoint.ticks) !== originalInPointTicks || String(after.clip.outPoint.ticks) !== originalOutPointTicks) {
-            moveDrift.push("source in/out points changed, so the clip was trimmed or slipped rather than moved");
-          }
-          if (moveDrift.length) {
-            ${args.new_track_index === undefined ? `
-            // Best-effort rollback: the original range on this track was vacated
-            // by this very clip, so writing it back cannot land on a neighbour.
-            var rolledBack = false;
-            try {
-              __writeClipSpan(after.clip, originalStartTicks, originalEndTicks);
-              var restored = __findClip("${nodeId}");
-              rolledBack = !!restored &&
-                String(restored.clip.start.ticks) === originalStartTicks && String(restored.clip.end.ticks) === originalEndTicks &&
-                String(restored.clip.inPoint.ticks) === originalInPointTicks && String(restored.clip.outPoint.ticks) === originalOutPointTicks;
-            } catch (rollbackErr) {}
-            return __error("Premiere did not apply a verified move: " + moveDrift.join("; ") + ". " + (rolledBack ? "The clip was restored to its original timeline range." : "The clip may be in an inconsistent state; use Undo to restore it.") + " Structural clip edits are known to no-op on some Premiere Pro 26.x installations (confirmed on 26.2.2).");
-            ` : `
-            return __error("Premiere did not apply a verified move: " + moveDrift.join("; ") + ". The clip changed track, so its original range is not rewritten automatically; use Undo to restore it. Structural clip edits are known to no-op on some Premiere Pro 26.x installations (confirmed on 26.2.2).");
-            `}
-          }
-          ${args.new_track_index !== undefined ? `
-          if (after.trackIndex !== ${args.new_track_index}) {
-            return __error("Premiere did not move the clip to track ${args.new_track_index}; it is still on track " + after.trackIndex + ". Structural clip edits are known to no-op on some Premiere Pro 26.x installations (confirmed on 26.2.2).");
-          }
-          ` : ""}
-
-          var movePayload = {
-            transitionsAffected: [],
-            moved: true,
-            verified: true,
-            clipName: clipName,
-            newStart: actualStart,
-            newEnd: actualEnd,
-            durationSeconds: actualEnd - actualStart,
-            trackIndex: after.trackIndex
-          };
-          var moveSnap = __frameSnapReceipt(requestedStartTicks, newStartTicks, frameTicks, "requestedStartSeconds", "appliedStartSeconds");
-          if (moveSnap.requestedStartSeconds !== undefined) { movePayload.requestedStartSeconds = moveSnap.requestedStartSeconds; movePayload.appliedStartSeconds = moveSnap.appliedStartSeconds; }
-          return __result(movePayload);
-        `);
-        return sendCommand(script, bridgeOptions);
+        if (args.include_linked !== undefined && typeof args.include_linked !== "boolean") {
+          return { success: false, error: "include_linked must be boolean." };
+        }
+        return sendCommand(moveClipScript(args), bridgeOptions);
       },
     },
 
@@ -891,15 +736,17 @@ export function getTimelineTools(
             // timeline edge where it was (the head trim never moved the clip).
             ${args.new_in_seconds !== undefined ? `
             var trimInTicks = parseFloat(originalInPointTicks) + __trimDeltaTicks;
+            var trimInDigits = __tickDigits(trimInTicks);
             var trimStart = new Time();
-            trimStart.ticks = String(Math.round(parseFloat(originalStartTicks) + (trimInTicks - parseFloat(originalInPointTicks))));
+            if (!trimInDigits || !__setTimeTicks(trimStart, parseFloat(originalStartTicks) + (trimInTicks - parseFloat(originalInPointTicks)))) return __editFail("Trim start time is not a valid non-negative tick value; nothing was changed.");
             clip.start = trimStart;
-            clip.inPoint = String(Math.round(trimInTicks));` : `
+            clip.inPoint = trimInDigits;` : `
             var trimOutTicks = parseFloat(originalOutPointTicks) + __trimDeltaTicks;
+            var trimOutDigits = __tickDigits(trimOutTicks);
             var trimEnd = new Time();
-            trimEnd.ticks = String(Math.round(parseFloat(originalEndTicks) + (trimOutTicks - parseFloat(originalOutPointTicks))));
+            if (!trimOutDigits || !__setTimeTicks(trimEnd, parseFloat(originalEndTicks) + (trimOutTicks - parseFloat(originalOutPointTicks)))) return __editFail("Trim end time is not a valid non-negative tick value; nothing was changed.");
             clip.end = trimEnd;
-            clip.outPoint = String(Math.round(trimOutTicks));`}
+            clip.outPoint = trimOutDigits;`}
 
             // Re-find the TrackItem after the write. Premiere can replace stale
             // DOM references during an edit, especially for audio clips.
@@ -1226,13 +1073,15 @@ export function getTimelineTools(
             // Documented TrackItem.end is a read/write Time. Write a Time built from
             // ticks; fall back to a tick string on hosts that reject the object.
             var writeErrors = [];
+            var targetEndDigits = __tickDigits(targetEndTicks);
+            if (!targetEndDigits) return __editFail("The requested end is not a valid non-negative tick value; nothing was changed.");
             try {
               var newEnd = new Time();
-              newEnd.ticks = String(targetEndTicks);
+              newEnd.ticks = targetEndDigits;
               clip.end = newEnd;
             } catch (timeWriteError) {
               writeErrors.push(timeWriteError.toString());
-              try { clip.end = String(targetEndTicks); } catch (tickWriteError) { writeErrors.push(tickWriteError.toString()); }
+              try { clip.end = targetEndDigits; } catch (tickWriteError) { writeErrors.push(tickWriteError.toString()); }
             }
             // Keep the source out point consistent with the new visible end. Premiere
             // 25.2 leaves outPoint stale after an end write, which later made
@@ -1241,7 +1090,9 @@ export function getTimelineTools(
             if (!isStillImage) {
               try {
                 var inTicksNow = parseFloat(clip.inPoint.ticks);
-                if (isFinite(inTicksNow)) clip.outPoint = String(Math.round(inTicksNow + (targetEndTicks - startTicks)));
+                var outPointDigits = isFinite(inTicksNow) ? __tickDigits(inTicksNow + (targetEndTicks - startTicks)) : null;
+                if (isFinite(inTicksNow) && !outPointDigits) throw new Error("source out point is not a valid non-negative tick value");
+                if (outPointDigits) clip.outPoint = outPointDigits;
               } catch (outPointWriteError) { writeErrors.push("outPoint: " + outPointWriteError.toString()); }
             }
 
@@ -1587,6 +1438,8 @@ export function getTimelineTools(
               expectedInTicks: originalMarks.inTicks, expectedOutTicks: originalMarks.outTicks
             });
           }
+          var startTickDigits = __tickDigits(startTicks);
+          if (!startTickDigits) return __refuse("Duplicate start time is not a valid non-negative tick value; nothing was changed.");
           var placeError = null;
           try {
             if (!reuseHighRateMarks) {
@@ -1597,14 +1450,14 @@ export function getTimelineTools(
             // missing media kind from -1 to 0 overwrites V0 or A0 (occupied or not).
             // Single-kind copies use Track.overwriteClip so the other type is untouched.
             if (videoTarget >= 0 && audioTarget >= 0) {
-              seq.overwriteClip(item, String(startTicks), videoTarget, audioTarget);
+              seq.overwriteClip(item, startTickDigits, videoTarget, audioTarget);
             } else {
               var destTrack = videoTarget >= 0 ? seq.videoTracks[videoTarget] : seq.audioTracks[audioTarget];
               if (!destTrack || typeof destTrack.overwriteClip !== "function") {
                 throw new Error("Track.overwriteClip is unavailable on this Premiere build");
               }
               var at = new Time();
-              at.ticks = String(startTicks);
+              if (!__setTimeTicks(at, startTicks)) throw new Error("Duplicate start time is not a valid tick value");
               destTrack.overwriteClip(item, at);
             }
           } catch (overwriteError) {
@@ -1645,7 +1498,7 @@ export function getTimelineTools(
             if (Math.abs(parseFloat(placed.start.ticks) - startTicks) >= frameTicks / 2) return;
             if (Math.abs(parseFloat(placed.end.ticks) - endTicks) < frameTicks / 2) return;
             var endTime = new Time();
-            endTime.ticks = String(endTicks);
+            if (!__setTimeTicks(endTime, endTicks)) return;
             try { placed.end = endTime; endCorrected = true; } catch (endError) {}
           }
           correctEnd(newVideo);
@@ -1664,9 +1517,9 @@ export function getTimelineTools(
             if (Math.abs(parseFloat(placed.end.ticks) - endTicks) >= frameTicks / 2) return;
             try {
               var slipIn = new Time();
-              slipIn.ticks = String(Math.round(inTicks));
+              if (!__setTimeTicks(slipIn, inTicks)) return;
               var slipOut = new Time();
-              slipOut.ticks = String(Math.round(inTicks + (endTicks - startTicks)));
+              if (!__setTimeTicks(slipOut, inTicks + (endTicks - startTicks))) return;
               placed.inPoint = slipIn;
               placed.outPoint = slipOut;
               inCorrected = true;
@@ -1810,17 +1663,17 @@ export function getTimelineTools(
             }
             if (component.matchName === "AE.ADBE Motion" || component.displayName === "Motion") motion = component;
           }
-          if (${args.opacity !== undefined ? "true" : "false"} && opacityIndices.length > 1) return __error("Opacity is ambiguous at property indices [" + opacityIndices.join(", ") + "]; nothing was changed.");
+          if (${args.opacity !== undefined ? "true" : "false"} && opacityIndices.length > 1) return __refuse("Opacity is ambiguous at property indices [" + opacityIndices.join(", ") + "]; nothing was changed.");
           ${args.opacity !== undefined ? `
-          if (!opacityProp) return __error("Opacity property was not found; nothing was changed.");
+          if (!opacityProp) return __refuse("Opacity property was not found; nothing was changed.");
           ` : ""}
           ${args.scale !== undefined || args.position_x !== undefined || args.position_y !== undefined || args.rotation !== undefined ? `
-          if (!motion) return __error("Motion component was not found; nothing was changed.");
+          if (!motion) return __refuse("Motion component was not found; nothing was changed.");
           ` : ""}
           ${args.opacity !== undefined ? `
           var beforeOpacity = NaN;
           try { beforeOpacity = readNumericProperty(opacityProp); } catch (e) {}
-          if (!isFinite(beforeOpacity)) return __error("Opacity value could not be read before mutation; nothing was changed.");
+          if (!isFinite(beforeOpacity)) return __refuse("Opacity value could not be read before mutation; nothing was changed.");
           ` : ""}
           ${args.scale !== undefined ? `
           var uniformScale = __isUniformScale(motion);
@@ -1832,26 +1685,26 @@ export function getTimelineTools(
             if (__videoIntrinsicPropertyMatches(motion.properties[sp], "Scale") || __videoIntrinsicPropertyMatches(motion.properties[sp], "Scale Height")) { scaleHeight = motion.properties[sp]; scaleHeightIndices.push(sp); }
             else if (__videoIntrinsicPropertyMatches(motion.properties[sp], "Scale Width")) { scaleWidth = motion.properties[sp]; scaleWidthIndices.push(sp); }
           }
-          if (scaleHeightIndices.length > 1) return __error("Motion Scale is ambiguous at property indices [" + scaleHeightIndices.join(", ") + "]; nothing was changed.");
-          if (scaleWidthIndices.length > 1) return __error("Motion Scale Width is ambiguous at property indices [" + scaleWidthIndices.join(", ") + "]; nothing was changed.");
-          if (!scaleHeight || (!uniformScale && !scaleWidth)) return __error("Required Motion Scale properties were not found; nothing was changed.");
+          if (scaleHeightIndices.length > 1) return __refuse("Motion Scale is ambiguous at property indices [" + scaleHeightIndices.join(", ") + "]; nothing was changed.");
+          if (scaleWidthIndices.length > 1) return __refuse("Motion Scale Width is ambiguous at property indices [" + scaleWidthIndices.join(", ") + "]; nothing was changed.");
+          if (!scaleHeight || (!uniformScale && !scaleWidth)) return __refuse("Required Motion Scale properties were not found; nothing was changed.");
           var beforeScaleHeight = NaN;
           var beforeScaleWidth = NaN;
           try { beforeScaleHeight = readNumericProperty(scaleHeight); } catch (eScaleHeight) {}
           try { beforeScaleWidth = uniformScale ? beforeScaleHeight : readNumericProperty(scaleWidth); } catch (eScaleWidth) {}
-          if (!isFinite(beforeScaleHeight) || !isFinite(beforeScaleWidth)) return __error("Motion Scale values could not be read before mutation; nothing was changed.");
+          if (!isFinite(beforeScaleHeight) || !isFinite(beforeScaleWidth)) return __refuse("Motion Scale values could not be read before mutation; nothing was changed.");
           ` : ""}
           ${args.position_x !== undefined || args.position_y !== undefined ? `
           var positionProp = null;
           var positionIndices = [];
           for (var pp = 0; pp < motion.properties.numItems; pp++) if (__videoIntrinsicPropertyMatches(motion.properties[pp], "Position")) { positionProp = motion.properties[pp]; positionIndices.push(pp); }
-          if (positionIndices.length > 1) return __error("Motion Position is ambiguous at property indices [" + positionIndices.join(", ") + "]; nothing was changed.");
-          if (!positionProp) return __error("Position property was not found; nothing was changed.");
+          if (positionIndices.length > 1) return __refuse("Motion Position is ambiguous at property indices [" + positionIndices.join(", ") + "]; nothing was changed.");
+          if (!positionProp) return __refuse("Position property was not found; nothing was changed.");
           var beforePosition = null;
           try { beforePosition = positionProp.getValue(); } catch (ePosition) {}
-          if (!beforePosition || typeof beforePosition !== "object" || beforePosition.length < 2 || typeof beforePosition[0] !== "number" || typeof beforePosition[1] !== "number" || !isFinite(beforePosition[0]) || !isFinite(beforePosition[1])) return __error("Position value could not be read before mutation; nothing was changed.");
+          if (!beforePosition || typeof beforePosition !== "object" || beforePosition.length < 2 || typeof beforePosition[0] !== "number" || typeof beforePosition[1] !== "number" || !isFinite(beforePosition[0]) || !isFinite(beforePosition[1])) return __refuse("Position value could not be read before mutation; nothing was changed.");
           var positionScale = __motionPointScale(positionProp, __sequenceFrameSize(app.project.activeSequence), "${escapeForExtendScript(args.units ?? "pixels")}");
-          if (!positionScale) return __error("The sequence frame size is unreadable, so position pixels cannot be converted; nothing was changed.");
+          if (!positionScale) return __refuse("The sequence frame size is unreadable, so position pixels cannot be converted; nothing was changed.");
           var wantedPositionX = ${args.position_x !== undefined ? `${args.position_x} * positionScale.x` : "Number(beforePosition[0])"};
           var wantedPositionY = ${args.position_y !== undefined ? `${args.position_y} * positionScale.y` : "Number(beforePosition[1])"};
           ` : ""}
@@ -1859,11 +1712,11 @@ export function getTimelineTools(
           var rotationProp = null;
           var rotationIndices = [];
           for (var rp = 0; rp < motion.properties.numItems; rp++) if (__videoIntrinsicPropertyMatches(motion.properties[rp], "Rotation")) { rotationProp = motion.properties[rp]; rotationIndices.push(rp); }
-          if (rotationIndices.length > 1) return __error("Motion Rotation is ambiguous at property indices [" + rotationIndices.join(", ") + "]; nothing was changed.");
-          if (!rotationProp) return __error("Rotation property was not found; nothing was changed.");
+          if (rotationIndices.length > 1) return __refuse("Motion Rotation is ambiguous at property indices [" + rotationIndices.join(", ") + "]; nothing was changed.");
+          if (!rotationProp) return __refuse("Rotation property was not found; nothing was changed.");
           var beforeRotation = NaN;
           try { beforeRotation = readNumericProperty(rotationProp); } catch (eRotation) {}
-          if (!isFinite(beforeRotation)) return __error("Rotation value could not be read before mutation; nothing was changed.");
+          if (!isFinite(beforeRotation)) return __refuse("Rotation value could not be read before mutation; nothing was changed.");
           ` : ""}
 
           var writeErrors = [];
@@ -2055,8 +1908,9 @@ export function getTimelineTools(
             var endGap = oldEnd - parseFloat(replacement.end.ticks);
             if (Math.abs(endGap) > __TICK_MATCH_TOL && Math.abs(endGap) <= markTolerance + __sequenceFrameTicks(seq)) {
               var endTime = new Time();
-              endTime.ticks = String(oldEnd);
-              try { replacement.end = endTime; endCorrected = true; } catch (eEnd) {}
+              if (__setTimeTicks(endTime, oldEnd)) {
+                try { replacement.end = endTime; endCorrected = true; } catch (eEnd) {}
+              }
             }
           }
           var problems = [];

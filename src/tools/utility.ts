@@ -783,8 +783,9 @@ export function getUtilityTools(bridgeOptions: BridgeOptions, dependencies: Util
           overwrite: { type: "boolean", description: "Explicitly allow replacing an existing output file (default: false)." },
           time_seconds: {
             type: "number",
+            minimum: 0,
             description:
-              "Time in the sequence to freeze (in seconds). Uses playhead if omitted.",
+              "Time in the sequence to freeze (in seconds, finite, at least 0). Uses playhead if omitted.",
           },
           output_path: {
             type: "string",
@@ -805,6 +806,10 @@ export function getUtilityTools(bridgeOptions: BridgeOptions, dependencies: Util
         overwrite?: boolean;
         duration_seconds?: number;
       }) => {
+        // A given time that is invalid must never fall back to the playhead frame.
+        if (args.time_seconds !== undefined && (typeof args.time_seconds !== "number" || !Number.isFinite(args.time_seconds) || args.time_seconds < 0)) {
+          return { success: false, error: "time_seconds must be a finite non-negative number; omit it to use the playhead. Nothing was exported or imported.", data: { mutationOutcome: "not_applied", timelineChanged: false } };
+        }
         const durationSeconds = args.duration_seconds ?? 2;
         if (!Number.isFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > 3600) {
           return { success: false, error: "duration_seconds must be a finite number above 0 and at most 3600." };
@@ -815,7 +820,7 @@ export function getUtilityTools(bridgeOptions: BridgeOptions, dependencies: Util
 
           ${
             args.time_seconds !== undefined
-              ? `var timeTicks = __secondsToTicks(${args.time_seconds}).toString();`
+              ? `var timeTicks = __requestedTickDigits(${args.time_seconds});`
               : `var timeTicks = seq.getPlayerPosition().ticks;`
           }
 
@@ -824,6 +829,7 @@ export function getUtilityTools(bridgeOptions: BridgeOptions, dependencies: Util
           if (outputPath.lastIndexOf(".") <= outputSlash) outputPath += ".png";
           if (new File(outputPath).exists && ${args.overwrite !== true}) return __refuse("Output already exists; choose a new output_path or explicitly set overwrite true. No frame was exported or imported.");
           var res = __exportStillFrame(outputPath, timeTicks);
+          if (!res.ok && res.notApplied) return __error(res.error, { mutationOutcome: "not_applied", timelineChanged: false });
           if (!res.ok) return __error(res.error + " [" + res.notes.join("; ") + "]");
 
           // Import back and find the new project item by node ID.
@@ -1799,13 +1805,12 @@ export function getUtilityTools(bridgeOptions: BridgeOptions, dependencies: Util
           if (!isFinite(requestedMarkerTicks) || !isFinite(requestedMarkerEndTicks)) return __error("Marker time exceeds the finite tick range; no marker was created.");
           var marker = markers.createMarker(${args.time_seconds});
           if (!marker) return __error("Premiere did not return a source marker after creation; inspect before retrying.", { outcome: "committed_unverified", timelineChanged: null, verified: false });
-          var markerClock = __setMarkerRangeTicks(marker, requestedMarkerTicks, requestedMarkerEndTicks);
-          if (!markerClock.ok) return __error("The source marker was created but its exact tick range could not be verified; inspect before retrying.", { markerCreated: true, timelineChanged: true, verified: false, outcome: "committed_unverified", guid: marker.guid ? String(marker.guid) : null, requestedTicks: String(requestedMarkerTicks), storedTicks: markerClock.startTicks, storedEndTicks: markerClock.endTicks });
-
           ${args.name ? `marker.name = "${escapeForExtendScript(args.name)}";` : ""}
           ${args.comments ? `marker.comments = "${escapeForExtendScript(args.comments)}";` : ""}
           ${args.type ? `marker.type = "${escapeForExtendScript(args.type)}";` : ""}
           ${args.color_index !== undefined ? `marker.setColorByIndex(${args.color_index});` : ""}
+          var markerClock = __setMarkerRangeTicks(marker, requestedMarkerTicks, requestedMarkerEndTicks);
+          if (!markerClock.ok) return __error("The source marker was created but its exact tick range could not be verified; inspect before retrying.", { markerCreated: true, timelineChanged: true, verified: false, outcome: "committed_unverified", guid: marker.guid ? String(marker.guid) : null, requestedTicks: __tickDigits(requestedMarkerTicks), storedTicks: markerClock.startTicks, storedEndTicks: markerClock.endTicks });
 
           var problems = [], unverifiedFields = [];
           ${args.name ? `if (String(marker.name) !== "${escapeForExtendScript(args.name)}") problems.push("name reads back as " + marker.name);` : ""}
@@ -1817,7 +1822,7 @@ export function getUtilityTools(bridgeOptions: BridgeOptions, dependencies: Util
             return __error("The marker was created at ${args.time_seconds}s on " + item.name + ", but " + problems.join("; ") + ".", { markerCreated: true, timelineChanged: true, verified: false, outcome: "committed_unverified", unverifiedFields: unverifiedFields });
           }
 
-          return __result({ added: true, verified: unverifiedFields.length === 0, outcome: unverifiedFields.length ? "committed_unverified" : "verified", unverifiedFields: unverifiedFields, item: item.name, requestedTicks: String(requestedMarkerTicks), storedTicks: markerClock.startTicks, storedEndTicks: markerClock.endTicks, timeSeconds: __ticksToSeconds(marker.start.ticks), endSeconds: parseFloat(marker.end.seconds), name: marker.name, type: marker.type });
+          return __result({ added: true, verified: unverifiedFields.length === 0, outcome: unverifiedFields.length ? "committed_unverified" : "verified", unverifiedFields: unverifiedFields, item: item.name, requestedTicks: __tickDigits(requestedMarkerTicks), storedTicks: markerClock.startTicks, storedEndTicks: markerClock.endTicks, timeSeconds: __ticksToSeconds(marker.start.ticks), endSeconds: parseFloat(marker.end.seconds), name: marker.name, type: marker.type });
         `);
         return sendCommand(script, bridgeOptions);
       },
