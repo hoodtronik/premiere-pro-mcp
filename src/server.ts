@@ -62,6 +62,7 @@ import { getDialogueAnalysisTools } from "./tools/dialogue-analysis.js";
 import { MediaWatchRegistry, getMediaWatchTools } from "./tools/media-watch.js";
 import { getWorkflowRecipeTools } from "./tools/workflow-recipes.js";
 import { getTimelineQaTools } from "./tools/timeline-qa.js";
+import { getWindowEyesTools } from "./tools/window-eyes.js"; // hoodtronik fork
 import { getCrossAppWorkflowTools } from "./tools/cross-app-workflow.js";
 import { getSpeakerLayoutTools } from "./tools/speaker-layout.js";
 import { getMaskFitTools } from "./tools/mask-fit.js";
@@ -389,6 +390,7 @@ function collectStaticTools(
     ...getEditorialReviewTools(),
     ...getWorkflowRecipeTools(),
     ...getTimelineQaTools(),
+    ...getWindowEyesTools(), // hoodtronik fork: capture_app_window
     ...getCrossAppWorkflowTools(),
     ...getSpeakerLayoutTools(),
     ...getMaskFitTools(bridgeOptions),

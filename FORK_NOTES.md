@@ -32,3 +32,13 @@ Merged upstream/main (14 commits past v1.31.0: KAV-441 CEP preflight refusals pr
 ## 2026-12-11 sync (branch hoodtronik/sync-1.33)
 Merged upstream/main (89 commits, v1.31.0 -> v1.33.0). One conflict in `src/tools/effects.ts` (apply_effect catalog scan): kept the fork's loose-name `qeVideoCatalogMatch()` with upstream's `__refuse`. Fork test fixes: `tests/tools/project-manager.test.ts` (native Windows destination path from our consolidate patch), `tests/tools/extension-actions-gate.test.ts` (+2 fork tools). Full suite on this PC: all failures left (87) are the %TEMP% ACL refusal described under "Bridge directory on this PC"; none from the merge. The CEP panel changed upstream (12 files): redeploy the panel before the next Premiere session.
 
+
+## 2026-12-12 capture_app_window ("eyes", Ilyas's 12-11 ask)
+New fork tool `src/tools/window-eyes.ts`: Win32 PrintWindow (PW_RENDERFULLCONTENT) capture of Adobe Premiere Pro's
+visible top-level windows - main frame, floating panels, OPEN third-party plugin editors (FabFilter/Waves) - to PNG,
+no mouse move, no focus change, local-only (never the bridge). `list: true` enumerates hwnd/title/size; capture by
+unique title substring or hwnd; `process_name` widens to another app on request. PowerShell Add-Type C# runner,
+injectable for tests (`tests/tools/window-eyes.test.ts`). Registered in server.ts; gate-test counts now +3
+(`link_clips_by_start`, `probe_effect`, `capture_app_window`). Verified live on Premiere 26.x: 3-window list +
+3456x1408 main-frame PNG (`artifacts/eyes_live_main.png`). Known limit: a floating plugin editor is capturable only
+while its window is open; a minimized window is refused.

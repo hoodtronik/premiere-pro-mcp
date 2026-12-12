@@ -58,7 +58,7 @@ describe("extension actions: default-off gate", () => {
     const catalog = collectTools({}, resolveCapabilities());
     for (const name of NAMES) expect(catalog[name]).toBeUndefined();
     const defaults = await listedNames();
-    expect(defaults).toHaveLength(451 + 2); // hoodtronik fork: +link_clips_by_start, +probe_effect
+    expect(defaults).toHaveLength(451 + 3); // hoodtronik fork: +link_clips_by_start, +probe_effect, +capture_app_window
     for (const name of NAMES) expect(defaults).not.toContain(name);
     const full = await listedNames({ toolPacks: "full" });
     for (const name of NAMES) expect(full).not.toContain(name);
@@ -82,7 +82,7 @@ describe("extension actions: default-off gate", () => {
     vi.stubEnv("PREMIERE_MCP_EXTENSION_ACTIONS", "1");
     const names = await listedNames();
     for (const name of NAMES) expect(names).toContain(name);
-    expect(names).toHaveLength(453 + 2); // hoodtronik fork: +link_clips_by_start, +probe_effect
+    expect(names).toHaveLength(453 + 3); // hoodtronik fork: +link_clips_by_start, +probe_effect, +capture_app_window
   });
 
   it("gate on but HTTP transport: the tools stay absent", async () => {
