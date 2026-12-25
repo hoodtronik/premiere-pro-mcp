@@ -36,6 +36,13 @@ describe("structural readback receipts", () => {
     bridge({ app: { project } });
     expect(await advanced.create_sequence_from_clips.handler({ name: seq.name, item_ids: [item.nodeId] })).toMatchObject({ success: !ignored, data: { requestedClipCount: 1, clipCount: ignored ? 0 : 1, verified: !ignored, outcome: ignored ? "failed" : "verified" } });
   });
+  it("puts back a sequence name Premiere cut at its last dot", async () => {
+    const item = { nodeId: "item", name: "Source", type: 1 };
+    const seq = { sequenceID: "new-seq", name: "AD_v2", videoTracks: collection([{ clips: collection([{ projectItem: item, start: { ticks: "0" } }]) }], "numTracks"), audioTracks: collection([], "numTracks") };
+    const project = { rootItem: { children: collection([item]) }, sequences: collection([] as object[], "numSequences"), createNewSequenceFromClips: vi.fn(() => { project.sequences = collection([seq], "numSequences"); return seq; }) };
+    bridge({ app: { project } });
+    expect(await advanced.create_sequence_from_clips.handler({ name: "AD_v2.0", item_ids: ["item"] })).toMatchObject({ success: true, data: { name: "AD_v2.0", verified: true } });
+  });
   it("refuses an empty sequence request without calling the host", async () => {
     expect(await advanced.create_sequence_from_clips.handler({ name: "Empty", item_ids: [] })).toMatchObject({ success: false });
     expect(sent).not.toHaveBeenCalled();

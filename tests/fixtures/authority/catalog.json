@@ -604,6 +604,13 @@
     ]
   },
   {
+    "tool": "capture_app_window",
+    "args": {},
+    "required": [
+      "edit"
+    ]
+  },
+  {
     "tool": "capture_frame",
     "args": {},
     "required": [

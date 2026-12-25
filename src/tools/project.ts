@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   buildToolScript,
@@ -129,7 +130,19 @@ export function getProjectTools(bridgeOptions: BridgeOptions) {
               : "The copy was written; the active project is unchanged."
           });
         `);
-        return sendCommand(script, bridgeOptions);
+        const startedAt = Date.now();
+        const result = await sendCommand(script, bridgeOptions);
+        // CLAUDE-NOTE 2026-12-25 (seen live on 26.5.2): saveAs switches the active project, and the expected-project
+        // guard can then answer for the NEW project although the save happened. A refused command writes nothing, so a
+        // target file written during this call proves the save.
+        if (!result.success && /Expected project guard refused: active project differs/.test(result.error ?? "")) {
+          let written: { mtimeMs: number; size: number } | null = null;
+          try { written = statSync(args.path.trim()); } catch { /* no file: the refusal stands */ }
+          if (written && written.size > 0 && written.mtimeMs >= startedAt) {
+            return { success: true, data: { saved: true, verified: false, outcome: "committed_unverified", path: args.path.trim(), note: "Premiere wrote the file during this call and then switched to it, so the expected_project_path guard answered for the new project. Read get_project_info to confirm the active project, and pass the new path as expected_project_path from now on." } };
+          }
+        }
+        return result;
       },
     },
 

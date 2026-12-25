@@ -42,3 +42,11 @@ injectable for tests (`tests/tools/window-eyes.test.ts`). Registered in server.t
 (`link_clips_by_start`, `probe_effect`, `capture_app_window`). Verified live on Premiere 26.x: 3-window list +
 3456x1408 main-frame PNG (`artifacts/eyes_live_main.png`). Known limit: a floating plugin editor is capturable only
 while its window is open; a minimized window is refused.
+
+## 2026-12-25 sync (branch hoodtronik/sync-1.33)
+Merged upstream/main (18 commits past 1.33.0: preflight refusals no longer lock later edits, MSIX AppData bridge split, npm audit bumps). Only conflict: package-lock.json (took upstream's). No CEP panel change.
+Fork fixes, both hit live on Premiere 26.5.2 the same day:
+- `create_sequence_from_clips`: Premiere cuts a name at its last dot ("AD_v2.0" -> "AD_v2"); the tool now puts the requested name back before verifying.
+- `save_project_as` with `expected_project_path`: the save happened but the guard then answered for the new project ("nothing was changed"). A target file written during the call now returns `committed_unverified`, not a refusal. Why the guard runs again after the switch is not known.
+- Tool-count tests raised by one for our `capture_app_window`.
+Running the suite on this PC: set TEMP/TMP to a private folder (`C:\Users\hoodt\.pmcp_test_tmp`), or ~90 tests fail on the bridge folder permission check.
